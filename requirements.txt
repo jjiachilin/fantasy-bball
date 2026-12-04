@@ -1,0 +1,6 @@
+espn-api
+requests
+numpy
+scipy
+fastapi
+uvicorn
