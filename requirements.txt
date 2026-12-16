@@ -5,3 +5,5 @@ scipy
 fastapi
 uvicorn
 truststore
+nba_api
+pandas
