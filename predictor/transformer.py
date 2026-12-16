@@ -23,6 +23,9 @@ seed 0). Options after the name, space-separated:
   -rotation -matchup    drop an encoder;  plain = both dropped
   tm-positions          rotation encoder also sees teammates' positions
   minutes=aux|factor    also predict minutes (extra loss), or points = minutes x rate
+  minutes=budget        like factor, but minutes are a softmax share of the team's ~240
+                        among the player and his run-day teammates (needs the rotation
+                        encoder), so an absent teammate's minutes go to the others
   pretrain-minutes      also predict minutes in pretraining
   no-pretrain           skip pretraining
   epochs=N seeds=0,1 lr=X d=N encoder-lr=X max-groups=N
@@ -93,6 +96,10 @@ POINT_SCALE = 10.0  # fantasy points per unit of network output
 # --minutes: weight of the minutes loss next to the points loss (both in units of 10).
 MINUTES_WEIGHT = 0.5
 MIN_COL = 1 + BOX_STATS.index("MIN")  # column of minutes in Tokens._stats / features
+# minutes=budget: a teammate's prior claim on minutes = his recent minutes per game played x
+# his share of the team's last 5 games (TM_FEATURES columns, minutes scaled by 1/36).
+TEAM_MINUTES = 240.0
+TM_MIN5, TM_PLAYED5 = TM_FEATURES.index("last5_min"), TM_FEATURES.index("played_frac5")
 
 
 # --- Token table ------------------------------------------------------------------------
@@ -227,13 +234,14 @@ class RotationEncoder(nn.Module):
         self.attend = nn.MultiheadAttention(d_model, N_HEADS, batch_first=True)
         self.norm = nn.LayerNorm(d_model)
 
-    def forward(self, tm_x, tm_valid, player):
-        """tm_x G x T x F, tm_valid G x T (bool), player G x D -> G x D."""
+    def forward(self, tm_x, tm_valid, player, slots: bool = False):
+        """tm_x G x T x F, tm_valid G x T (bool), player G x D -> G x D (and, with
+        `slots`, each teammate's state after self-attention, G x T x D)."""
         h = torch.cat([self.null.expand(len(tm_x), 1, -1), self.embed(tm_x)], 1)
         pad = ~torch.cat([torch.ones(len(tm_x), 1, dtype=torch.bool), tm_valid], 1)
         h = self.layer(h, src_key_padding_mask=pad)
         out, _ = self.attend(self.query(player)[:, None], h, h, key_padding_mask=pad)
-        return self.norm(out[:, 0])
+        return (self.norm(out[:, 0]), h[:, 1:]) if slots else self.norm(out[:, 0])
 
 
 class Rotation:
@@ -446,8 +454,9 @@ class PointsModel(nn.Module):
                  matchup: bool = False, minutes: str = "off", pretrain_minutes: bool = False,
                  tm_features: int = len(TM_FEATURES)):
         """minutes: "off" (one output: points), "aux" (points + next-game minutes, the
-        minutes loss only shapes the encoders) or "factor" (points = minutes x rate, two
-        log-multipliers on the baseline method's own minutes and rate; see decode()).
+        minutes loss only shapes the encoders), "factor" (points = minutes x rate, two
+        log-multipliers on the baseline method's own minutes and rate; see decode()) or
+        "budget" (factor, with minutes = a share of the team budget; see forward()).
         pretrain_minutes: the pretraining head also predicts next-game minutes."""
         super().__init__()
         self.minutes = minutes
@@ -456,6 +465,13 @@ class PointsModel(nn.Module):
         self.next_game = mlp(d_model + len(BASIC_QUERY), 2 if pretrain_minutes else 1)
         self.rotation = RotationEncoder(d_model, tm_features) if rotation else None
         self.matchup = MatchupEncoder(d_model) if matchup else None
+        if minutes == "budget":
+            if not rotation:
+                raise ValueError("minutes=budget needs the rotation encoder")
+            self.slot_logit = nn.Linear(d_model, 1)  # learned change to a teammate's claim
+            nn.init.zeros_(self.slot_logit.weight)
+            nn.init.zeros_(self.slot_logit.bias)
+            self.log_budget = nn.Parameter(torch.tensor(math.log(TEAM_MINUTES)))
         n_head = d_model * (1 + rotation + matchup) + len(BASIC_QUERY) + 1 + n_row_query
         self.head = mlp(n_head, 1 if minutes == "off" else 2)  # fine-tuning head
         # Start the fine-tuning output at exactly zero: in residual mode the model
@@ -470,24 +486,45 @@ class PointsModel(nn.Module):
         h = self.encoder(x)
         return self.next_game(torch.cat([h, q], -1))
 
-    def forward(self, x, length, which, q_basic, q_row, tm=None, op=None):
+    def forward(self, x, length, which, q_basic, q_row, tm=None, op=None, m0=None):
         """Head output (POINT_SCALE units) per target game.
 
         x/length: one history per player-run; which: the history each target row uses;
         tm: (teammate features, valid mask) per player-run, if the rotation encoder is on;
-        op: (opponent-game features, valid mask) per row, if the matchup encoder is on.
+        op: (opponent-game features, valid mask) per row, if the matchup encoder is on;
+        m0: the baseline method's minutes per row (needed for minutes=budget).
         """
         h = self.encoder(x)
         state = h[torch.arange(len(h)), length - 1]
         last = state[which]
         parts = [last]
+        slots = None
         if self.rotation is not None:
-            parts.append(self.rotation(*tm, state)[which])
+            if self.minutes == "budget":
+                summary, slots = self.rotation(*tm, state, slots=True)
+            else:
+                summary = self.rotation(*tm, state)
+            parts.append(summary[which])
         if self.matchup is not None:
             parts.append(self.matchup(*op, last, q_basic))
         generic = self.next_game(torch.cat([last, q_basic], -1))[:, :1]
         out = self.head(torch.cat([*parts, q_basic, generic, q_row], -1))
-        return out.squeeze(-1) if self.minutes == "off" else out
+        if self.minutes == "off":
+            return out.squeeze(-1)
+        if self.minutes == "budget":
+            # Minutes = budget x softmax share among the player and his teammates. Claims
+            # start at log(minutes): his own baseline minutes, and each teammate's recent
+            # minutes x share of recent team games played (out-streak teammates claim
+            # little). Output 0 becomes log(minutes / m0), as in factor mode.
+            tm_x, tm_valid = tm
+            prior = tm_x[..., TM_MIN5] * 36.0 * tm_x[..., TM_PLAYED5]
+            claim = torch.log1p(prior) + self.slot_logit(slots).squeeze(-1)
+            claim = claim.masked_fill(~tm_valid, float("-inf"))[which]
+            own = torch.log1p(m0) + out[:, 0]
+            share = torch.softmax(torch.cat([own[:, None], claim], 1), 1)[:, 0]
+            minutes = (self.log_budget.exp() * share).clamp(0.5, 48.0)
+            out = torch.stack([torch.log(minutes / m0), out[:, 1]], 1)
+        return out
 
 
 def decode(out, minutes: str, target: str, baseline, offset: float, m0):
@@ -502,6 +539,7 @@ def decode(out, minutes: str, target: str, baseline, offset: float, m0):
     if minutes == "aux":
         base = baseline if target == "residual" else offset
         return base + POINT_SCALE * out[:, 0], m0 + POINT_SCALE * out[:, 1]
+    # factor and budget: output 0 = log minutes multiplier, output 1 = log rate multiplier.
     mult = torch.exp(out.clamp(-3.0, 3.0))
     return baseline * mult[:, 0] * mult[:, 1], m0 * mult[:, 0]
 
@@ -683,10 +721,12 @@ class Trainer:
         d = self.data
         tm = self.rotation.batch(groups) if self.rotation is not None else None
         op = self.matchup.batch(rows) if self.matchup is not None else None
+        m0 = torch.from_numpy(d.base_minutes[rows])
         out = self.model(torch.from_numpy(x), torch.from_numpy(length), torch.from_numpy(which),
-                         torch.from_numpy(d.q_basic[rows]), torch.from_numpy(self.q_row[rows]), tm, op)
+                         torch.from_numpy(d.q_basic[rows]), torch.from_numpy(self.q_row[rows]), tm, op,
+                         m0)
         return decode(out, self.model.minutes, self.target, torch.from_numpy(d.baseline[rows]),
-                      self.offset, torch.from_numpy(d.base_minutes[rows]))
+                      self.offset, m0)
 
     def run(self, groups, rng=None, opt=None, sched=None) -> tuple[np.ndarray, np.ndarray]:
         """Train one epoch (if opt) or predict over player-run `groups`."""
@@ -934,7 +974,7 @@ def parse_options(name: str) -> SimpleNamespace:
             setattr(args, opt[1:], False)
         elif opt in ("tm-positions", "pretrain-minutes", "no-pretrain", "monitor"):
             setattr(args, opt.replace("-", "_"), True)
-        elif key == "minutes" and value in ("off", "aux", "factor"):
+        elif key == "minutes" and value in ("off", "aux", "factor", "budget"):
             args.minutes = value
         elif key in ("epochs", "d", "max-groups"):
             setattr(args, {"d": "d_model", "max-groups": "max_groups"}.get(key, key), int(value))
@@ -947,6 +987,8 @@ def parse_options(name: str) -> SimpleNamespace:
                              "(see predictor/transformer.py's docstring)")
     if args.tm_positions and not args.rotation:
         raise ValueError("tm-positions needs the rotation encoder")
+    if args.minutes == "budget" and not args.rotation:
+        raise ValueError("minutes=budget needs the rotation encoder")
     return args
 
 
@@ -1110,6 +1152,6 @@ class LiveTransformer(LiveFeatures):
         baseline = torch.tensor([k["baseline"] for k in keys], dtype=torch.float32)
         m0 = torch.tensor([max(r["ewma5_mpg"], 1.0) for r in rows], dtype=torch.float32)
         with torch.no_grad():
-            pred = np.mean([decode(m(*args, tm, op), self.minutes, ck["target"], baseline,
+            pred = np.mean([decode(m(*args, tm, op, m0), self.minutes, ck["target"], baseline,
                                    tok.points_mean, m0)[0].numpy() for m in self.models], axis=0)
         return self.finish(keys, pred, scale_inputs)

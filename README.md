@@ -555,6 +555,17 @@ The 2-seed direct result (−0.238) was flattered by one seed; its single-model 
 teammate's G/F/C position, 1 seed): 13.939 week MAE at epoch 4 vs 13.921 for the live design.
 No gain, so it stays off.
 
+**Team minutes budget** (`transformer minutes=budget`, 1 seed). A player's minutes are a softmax
+share of a learned team budget (starting at 240) among him and his run-day teammates. Each
+teammate's claim starts at his recent minutes × his share of the team's last 5 games and is
+corrected by the rotation encoder, so an out-streak teammate's minutes go to the others. Points
+= those minutes × a learned rate multiplier on the formula, as in `minutes=factor`. The roster
+is the one known on the run day, not the players who actually played the target game, which
+would leak who sat out. 13.956 week MAE at epoch 4 (13.944 at epoch 3) vs 13.921; minutes MAE
+5.14 vs 5.24 for the formula's minutes. No gain, also with a teammate out (14.01 vs 13.97), so it
+stays off. Like `minutes=factor`, tying points to a minutes × rate split seems to cost more than
+the structure adds. Log: `data/nn_dev_budget_s0.txt`.
+
 ## Backtesting Methodology
 
 [evaluation/backtest.py](evaluation/backtest.py) evaluates every method in
@@ -752,5 +763,4 @@ Next:
       `Predictor` interface in `predictor/`; all test-season numbers reproduced, with top-10 now
       computed the same way for every method
 - [x] Teammate positions in the rotation encoder (`tm-positions`): 13.939 vs 13.921 on dev, no gain
-- [ ] Team minutes budget: scale each team's predicted minutes in a game to the ~240 available,
-      so one player's extra minutes come out of his teammates'
+- [x] Team minutes budget (`minutes=budget`): 13.956 vs 13.921 on dev, no gain
