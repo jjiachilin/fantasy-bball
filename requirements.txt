@@ -8,3 +8,4 @@ truststore
 nba_api
 pandas
 lightgbm
+torch
