@@ -1,8 +1,22 @@
 import argparse
 from datetime import date, timedelta
 import os
-from fetcher import build_milp_candidate_pool, connect_league
-from optimizer import solve_weekly_milp
+from fetcher import (
+    build_milp_candidate_pool,
+    build_roster_inputs,
+    connect_league,
+    fetch_current_matchup,
+    fetch_nba_schedule_by_date,
+    safe_fetch_game_logs,
+    safe_predict_game_points,
+)
+from scoring import DEFAULT_METHOD
+from optimizer import (
+    attribute_move_gains,
+    projection_variance,
+    solve_weekly_milp,
+    win_probability,
+)
 
 
 def remaining_matchup_dates(
@@ -43,10 +57,34 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--fa-pool-size",
         type=int,
-        default=35,
-        help="Number of top free agents in the MILP candidate pool (default: 35).",
+        default=50,
+        help="Number of top free agents in the MILP candidate pool (default: 50).",
+    )
+    parser.add_argument(
+        "--predictor",
+        choices=["lgbm", "handbuilt"],
+        default="lgbm",
+        help="How to project points: the LightGBM model (default; best in the backtest, "
+        "train it with `python gbm_model.py --save-live`) or the hand-built method "
+        "DEFAULT_METHOD in scoring.py.",
     )
     return parser.parse_args()
+
+
+def load_predictor(kind: str, espn_year: int):
+    """The LightGBM predictor, or None (hand-built method) if asked for or unavailable."""
+    if kind != "lgbm":
+        print(f"Predictor: {DEFAULT_METHOD} (hand-built)")
+        return None
+    try:
+        from live_gbm import LiveGBM
+
+        predictor = LiveGBM(espn_year)
+    except Exception as exc:
+        print(f"Warning: LightGBM predictor unavailable ({exc}); using {DEFAULT_METHOD}.")
+        return None
+    print("Predictor: LightGBM (falls back to the hand-built method for unmatched players)")
+    return predictor
 
 
 if __name__ == "__main__":
@@ -82,13 +120,17 @@ if __name__ == "__main__":
         "UTIL_3",
     ]
 
+    schedule_by_date = fetch_nba_schedule_by_date(dates)
+    predictor = load_predictor(args.predictor, int(league.year))
     players = build_milp_candidate_pool(
         league=league,
+        schedule_by_date=schedule_by_date,
         team_id=team_id,
         matchup_dates=dates,
         fa_fetch_size=150,
         top_fa_candidates=args.fa_pool_size,
         undroppable_names=protected_players,
+        predictor=predictor,
     )
 
     active_roster_size = sum(1 for p in players if p.is_on_initial_roster)
@@ -108,6 +150,15 @@ if __name__ == "__main__":
         acquisitions_cap=args.acquisitions,
     )
 
+    attribute_move_gains(
+        result=optimal,
+        players=players,
+        matchup_dates=dates,
+        lineup_slots=league_slots,
+        max_roster_size=active_roster_size,
+        baseline_points=baseline.optimal_total_points,
+    )
+
     gain = round(optimal.optimal_total_points - baseline.optimal_total_points, 2)
     print(f"Remaining window: {dates[0]} to {dates[-1]} ({len(dates)} days)")
     print(f"Acquisitions cap: {args.acquisitions}")
@@ -121,4 +172,49 @@ if __name__ == "__main__":
     if not optimal.moves:
         print("  No beneficial moves found within your acquisition cap.")
     for move in optimal.moves:
-        print(f"  {move.day}: ADD {move.adds} | DROP {move.drops}")
+        gain_str = f"{move.points_gained:+.2f} pts" if move.points_gained is not None else "n/a"
+        print(f"  {move.day}: ADD {move.adds} | DROP {move.drops}  ->  {gain_str}")
+
+    print("\nMatchup Outlook:")
+    matchup = fetch_current_matchup(league, team_id)
+    if matchup is None:
+        print("  Not available (bye week, or league isn't head-to-head points).")
+    else:
+        my_score, opp_team, opp_score = matchup
+        opp_logs = safe_fetch_game_logs(league, [p.playerId for p in opp_team.roster])
+        opp_players = build_roster_inputs(
+            opp_team,
+            dates,
+            schedule_by_date,
+            game_logs=opp_logs,
+            as_of=int(league.scoringPeriodId),
+            game_points=safe_predict_game_points(
+                predictor, list(opp_team.roster), opp_logs, dates
+            ),
+        )
+        opp_projection = solve_weekly_milp(
+            players=opp_players,
+            matchup_dates=dates,
+            lineup_slots=league_slots,
+            max_roster_size=len(opp_players),
+            acquisitions_cap=0,
+        )
+        opp_remaining = opp_projection.optimal_total_points
+        opp_var = projection_variance(opp_projection)
+        opp_final = round(opp_score + opp_remaining, 2)
+        print(f"  Opponent: {opp_team.team_name}")
+        print(f"  Current score: {my_score} - {opp_score}")
+        for label, result in (("no moves", baseline), ("with moves", optimal)):
+            prob = win_probability(
+                my_score,
+                result.optimal_total_points,
+                projection_variance(result),
+                opp_score,
+                opp_remaining,
+                opp_var,
+            )
+            my_final = round(my_score + result.optimal_total_points, 2)
+            print(
+                f"  Projected final ({label}): {my_final} - {opp_final}"
+                f"  ->  win probability {prob:.0%}"
+            )
