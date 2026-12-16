@@ -1,3 +1,4 @@
+import math
 from datetime import date
 from models import OptimizationResult, PlayerInput, ScheduledMove
 import numpy as np
@@ -29,8 +30,17 @@ def solve_weekly_milp(
     acquisitions_cap: int,
     same_day_adds_eligible: bool = True,
     max_adds_per_day: int | None = None,
+    fixed_adds: set[tuple[int, date]] | None = None,
+    fixed_drops: set[tuple[int, date]] | None = None,
 ) -> OptimizationResult:
-    """Solve the exact weekly streaming + positional lineup problem via HiGHS MILP."""
+    """Solve the exact weekly streaming + positional lineup problem via HiGHS MILP.
+
+    If `fixed_adds`/`fixed_drops` are given (sets of (player_id, date)), the add/drop
+    schedule is pinned to exactly those events and only the daily lineups are optimized.
+    """
+    pin_moves = fixed_adds is not None or fixed_drops is not None
+    fixed_adds = fixed_adds or set()
+    fixed_drops = fixed_drops or set()
     num_p = len(players)
     num_t = len(matchup_dates)
     num_s = len(lineup_slots)
@@ -62,6 +72,12 @@ def solve_weekly_milp(
             c[idx_a(p_i, t_i)] = 1e-4
             if not player.is_droppable:
                 ub[idx_d(p_i, t_i)] = 0.0
+            if pin_moves:
+                key = (player.player_id, day)
+                a_val = 1.0 if key in fixed_adds else 0.0
+                d_val = 1.0 if key in fixed_drops else 0.0
+                lb[idx_a(p_i, t_i)] = ub[idx_a(p_i, t_i)] = a_val
+                lb[idx_d(p_i, t_i)] = ub[idx_d(p_i, t_i)] = d_val
 
             pts = float(player.daily_points.get(day, 0.0))
             for s_i, slot in enumerate(lineup_slots):
@@ -168,6 +184,8 @@ def solve_weekly_milp(
     sol = np.rint(res.x).astype(int)
 
     moves: list[ScheduledMove] = []
+    add_events: set[tuple[int, date]] = set()
+    drop_events: set[tuple[int, date]] = set()
     total_adds = 0
     for t_i, day in enumerate(matchup_dates):
         day_adds: list[str] = []
@@ -175,9 +193,11 @@ def solve_weekly_milp(
         for p_i, player in enumerate(players):
             if sol[idx_a(p_i, t_i)] == 1:
                 day_adds.append(f"{player.name} ({player.team})")
+                add_events.add((player.player_id, day))
                 total_adds += 1
             if sol[idx_d(p_i, t_i)] == 1:
                 day_drops.append(f"{player.name} ({player.team})")
+                drop_events.add((player.player_id, day))
         if day_adds or day_drops:
             moves.append(ScheduledMove(day=day, adds=day_adds, drops=day_drops))
 
@@ -201,4 +221,67 @@ def solve_weekly_milp(
         total_acquisitions_used=total_adds,
         moves=moves,
         daily_lineups=daily_lineups,
+        add_events=add_events,
+        drop_events=drop_events,
     )
+
+
+def attribute_move_gains(
+    result: OptimizationResult,
+    players: list[PlayerInput],
+    matchup_dates: list[date],
+    lineup_slots: list[str],
+    max_roster_size: int,
+    baseline_points: float,
+) -> None:
+    """Set `points_gained` on each move day in `result.moves`.
+
+    Moves are applied cumulatively in date order: a day's gain is the optimal lineup
+    total with all moves through that day, minus the total with moves through the
+    previous move day. Gains therefore sum to the overall optimal-vs-baseline gain.
+    """
+    prev_points = baseline_points
+    for move in sorted(result.moves, key=lambda m: m.day):
+        adds = {e for e in result.add_events if e[1] <= move.day}
+        drops = {e for e in result.drop_events if e[1] <= move.day}
+        partial = solve_weekly_milp(
+            players=players,
+            matchup_dates=matchup_dates,
+            lineup_slots=lineup_slots,
+            max_roster_size=max_roster_size,
+            acquisitions_cap=len(adds),
+            fixed_adds=adds,
+            fixed_drops=drops,
+        )
+        move.points_gained = round(partial.optimal_total_points - prev_points, 2)
+        prev_points = partial.optimal_total_points
+
+
+# Typical game-to-game spread of NBA fantasy points: a player's SD is roughly
+# 35% of their average. This is a rule of thumb, not fitted to your league.
+PER_GAME_POINTS_CV = 0.35
+
+
+def projection_variance(result: OptimizationResult) -> float:
+    """Variance of the projected remaining points, treating starter-games as independent."""
+    return sum(
+        (PER_GAME_POINTS_CV * pts) ** 2
+        for starters in result.daily_lineups.values()
+        for _, _, pts in starters
+    )
+
+
+def win_probability(
+    my_current: float,
+    my_remaining: float,
+    my_variance: float,
+    opp_current: float,
+    opp_remaining: float,
+    opp_variance: float,
+) -> float:
+    """P(my final score > opponent's), via a normal approximation of the final margin."""
+    margin = (my_current + my_remaining) - (opp_current + opp_remaining)
+    sd = math.sqrt(my_variance + opp_variance)
+    if sd == 0.0:
+        return 1.0 if margin > 0 else 0.0 if margin < 0 else 0.5
+    return 0.5 * (1.0 + math.erf(margin / (sd * math.sqrt(2.0))))

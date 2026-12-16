@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 
 
@@ -18,6 +18,7 @@ class ScheduledMove:
     day: date
     adds: list[str]
     drops: list[str]
+    points_gained: float | None = None
 
 
 @dataclass
@@ -29,3 +30,5 @@ class OptimizationResult:
     total_acquisitions_used: int
     moves: list[ScheduledMove]
     daily_lineups: dict[date, list[tuple[str, str, float]]]
+    add_events: set[tuple[int, date]] = field(default_factory=set)
+    drop_events: set[tuple[int, date]] = field(default_factory=set)
