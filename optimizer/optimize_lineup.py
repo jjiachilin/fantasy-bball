@@ -1,6 +1,7 @@
 import argparse
 from datetime import date, timedelta
 import os
+import sys
 from sources.espn import (
     build_milp_candidate_pool,
     build_roster_inputs,
@@ -95,6 +96,7 @@ def load_predictor(kind: str, espn_year: int):
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")  # player names (Jokić) on Windows consoles
     args = parse_args()
     if args.acquisitions < 0:
         raise ValueError("--acquisitions must be 0 or greater.")
