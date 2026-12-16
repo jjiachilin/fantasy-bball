@@ -1,46 +1,39 @@
-"""Live LightGBM predictions for optimize_lineup.py.
+"""Live inputs for the learned predictors (predictor/lgbm.py LiveGBM, predictor/transformer.py
+LiveTransformer) in optimize_lineup.py.
 
-Builds the same features gbm_model.py trains on, from the same source (NBA.com box
-scores via nba_api), with the same code (gbm_model.run_features / game_features), so
-the live model sees inputs like the ones it was trained on. Train and save the model
-first with:
+Builds the same per-game feature rows the models train on, from the same source (NBA.com
+box scores via nba_api), with the same code (predictor.features.run_features /
+game_features), so the live models see inputs like the ones they were trained on.
 
-    python gbm_model.py --save-live
-
-Differences from training, all of which the model already handles as "missing":
+Differences from training, all of which the models already handle as "missing":
 - Vegas lines are not fetched live (they'd need lines for every past game this season
   to compute the player's usual implied total), so line features are NaN, as they are
   in training for games more than a day ahead.
 - Box scores only include finished games, so "before the run day" means before today.
 
-The model predicts ESPN-standard fantasy points. For leagues with custom scoring, each
+The models predict ESPN-standard fantasy points. For leagues with custom scoring, each
 player's predictions are scaled by (his ESPN points per game in your league) / (his
 ESPN-standard points per game from box scores) this season.
 """
 
 from datetime import date
-import json
 import math
 
-import lightgbm as lgb
 import pandas as pd
 import requests
 
-from backtest import (
-    CACHE_DIR,
-    ESPN_SCOREBOARD,
+from predictor.features import game_features, run_day_state, run_features
+from predictor.formulas import Game, GameLog
+from sources.espn import extract_positions, normalize_name, normalize_team
+from sources.fantasy_points import DEFAULT_SYSTEM, get_scoring_system
+from sources.game_logs import (
     MIN_PRIOR_GAMES,
     build_game_logs,
     build_team_index,
     league_rate,
-    load_positions,
-    load_season_box_scores,
-    previous_season,
+    team_game_days,
 )
-from fantasy_points import DEFAULT_SYSTEM, get_scoring_system
-from fetcher import extract_positions, normalize_name, normalize_team
-from gbm_model import live_model_path, game_features, run_day_state, run_features, team_game_days
-from scoring import Game, GameLog
+from sources.nba import CACHE_DIR, ESPN_SCOREBOARD, load_positions, load_season_box_scores, previous_season
 
 NAME_SUFFIXES = {"jr", "sr", "ii", "iii", "iv", "v"}
 MIN_SCALE_GAMES = 5  # games needed to trust a player's own league-scoring ratio
@@ -102,29 +95,19 @@ def _position_string(espn_positions: tuple[str, ...]) -> str:
     return "-".join(g for g, slots in groups if slots & set(espn_positions))
 
 
-class LiveGBM:
-    """Per-game LightGBM predictions for ESPN players over the matchup window."""
+class LiveFeatures:
+    """Run-day state and per-game feature rows for ESPN players (shared by LiveGBM and
+    LiveTransformer)."""
 
     def __init__(self, espn_year: int, today: date | None = None, scoring: str = DEFAULT_SYSTEM):
-        path = live_model_path(scoring)
-        if not path.exists():
-            raise FileNotFoundError(
-                f"{path.name} not found; train it with `python gbm_model.py --save-live`."
-            )
-        self.model = lgb.Booster(model_file=str(path))
-        meta_path = path.with_suffix(".json")
-        meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
-        self.mode = meta.get("mode", "direct")
-        self.features = self.model.feature_name()
-
         self.today = today or date.today()
         self.run = self.today.toordinal()
-        season = nba_season(espn_year)
+        self.season = nba_season(espn_year)
         system = get_scoring_system(scoring)
-        box = load_current_box_scores(season, self.today)
-        box = box[box["GAME_DATE"].dt.date < self.today]
+        box = load_current_box_scores(self.season, self.today)
+        self.box = box = box[box["GAME_DATE"].dt.date < self.today]
         try:
-            prev_box = load_season_box_scores(previous_season(season))
+            prev_box = load_season_box_scores(previous_season(self.season))
         except Exception:
             prev_box = box.iloc[0:0]
 
@@ -150,11 +133,10 @@ class LiveGBM:
         norm = normalize_name(name)
         return self.ids.get(norm) or self.ids.get(_strip_suffix(norm))
 
-    def predict(
-        self, raw_players: list, espn_logs: dict[int, GameLog], dates: list[date]
-    ) -> dict[int, dict[date, float]]:
-        """ESPN player id -> {date: predicted fantasy points} for each game in `dates`.
+    def build_rows(self, raw_players: list, espn_logs: dict[int, GameLog], dates: list[date]):
+        """(feature rows, keys, league-scale inputs) for each upcoming game in `dates`.
 
+        keys[i] = dict(espn_id, date, pid, day, opp, home, b2b, baseline) for rows[i].
         Players that can't be matched to NBA.com or have fewer than MIN_PRIOR_GAMES
         games this season are left out, so callers fall back to the hand-built method.
         """
@@ -185,7 +167,8 @@ class LiveGBM:
                 game = Game(day, 0.0, opponent=opp, b2b=b2b)
                 factor = self.adjustments.factor(game, True, False)
                 rows.append({**feats, **game_features(game, self.run, home, factor, math.nan)})
-                keys.append((espn_id, d, feats["baseline_pg"] * factor))
+                keys.append({"espn_id": espn_id, "date": d, "pid": pid, "day": day, "opp": opp,
+                             "home": home, "b2b": b2b, "baseline": feats["baseline_pg"] * factor})
 
             espn_log = espn_logs.get(espn_id) or []
             if espn_log:
@@ -193,20 +176,15 @@ class LiveGBM:
                     len(espn_log), sum(g.points for g in espn_log) / len(espn_log),
                     sum(g.points for g in prior) / len(prior),
                 )
+        return rows, keys, scale_inputs
 
-        if not rows:
-            return {}
-        frame = pd.DataFrame(rows)
-        for col in self.features:
-            if col not in frame:
-                frame[col] = math.nan
-        preds = self.model.predict(frame[self.features].astype(float))
-
+    def finish(self, keys: list[dict], values, scale_inputs) -> dict[int, dict[date, float]]:
+        """ESPN id -> {date: points}, clipped at 0 and scaled to the league's scoring."""
         scales = self._league_scales(scale_inputs)
         out: dict[int, dict[date, float]] = {}
-        for (espn_id, d, baseline), p in zip(keys, preds):
-            value = float(p + baseline if self.mode == "residual" else p)
-            out.setdefault(espn_id, {})[d] = round(max(value, 0.0) * scales.get(espn_id, 1.0), 2)
+        for key, value in zip(keys, values):
+            scaled = max(float(value), 0.0) * scales.get(key["espn_id"], 1.0)
+            out.setdefault(key["espn_id"], {})[key["date"]] = round(scaled, 2)
         return out
 
     @staticmethod

@@ -1,11 +1,12 @@
-"""Plot transformer dev-stage progress from one or more logs (data/nn_dev_*.txt).
+"""Plot transformer training progress from one or more logs (data/nn_dev_*.txt).
 
-Each log is one variant (python transformer_model.py --stage dev ... > data/nn_dev_X.txt).
+Each log is one variant, trained with per-epoch validation ("monitor"), e.g.
+    python -m evaluation.backtest --seasons 2022-23 --methods "transformer monitor" > data/nn_dev_X.txt
 Safe to run while training is still going: it plots whatever epochs are logged so far,
 averaging each epoch over the seeds that have reached it.
 
-    python plot_training.py
-    python plot_training.py --logs data/nn_dev_default.txt data/nn_dev_direct.txt
+    python -m training.plot_training
+    python -m training.plot_training --logs data/nn_dev_default.txt data/nn_dev_direct.txt
 """
 
 import argparse

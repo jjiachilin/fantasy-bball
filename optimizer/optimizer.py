@@ -1,6 +1,6 @@
 import math
 from datetime import date
-from models import OptimizationResult, PlayerInput, ScheduledMove
+from optimizer.models import OptimizationResult, PlayerInput, ScheduledMove
 import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, milp
 

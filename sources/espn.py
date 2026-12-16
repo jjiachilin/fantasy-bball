@@ -5,8 +5,8 @@ from datetime import date
 import os
 import unicodedata
 from espn_api.basketball import League
-from models import PlayerInput
-from scoring import (
+from optimizer.models import PlayerInput
+from predictor.formulas import (
     DEFAULT_GAME_CV,
     DEFAULT_METHOD,
     Game,
@@ -97,7 +97,7 @@ def extract_blended_per_game_points(
     as_of: int = 0,
     method_name: str = DEFAULT_METHOD,
 ) -> float:
-    """Expected fantasy points per game, from the chosen method in scoring.py.
+    """Expected fantasy points per game, from the chosen method in predictor/formulas.py.
 
     `game_log` is (scoringPeriodId, fantasy points) per game this season, oldest
     first; `as_of` is the current scoringPeriodId. Without a game log, falls back
@@ -252,7 +252,7 @@ def safe_predict_game_points(
     try:
         return predictor.predict(raw_players, game_logs, matchup_dates)
     except Exception as exc:  # network/format issues shouldn't kill the run
-        print(f"Warning: LightGBM predictions failed ({exc}); using {DEFAULT_METHOD} instead.")
+        print(f"Warning: Model predictions failed ({exc}); using {DEFAULT_METHOD} instead.")
         return {}
 
 

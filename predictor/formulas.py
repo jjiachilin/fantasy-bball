@@ -17,14 +17,17 @@ Separately, GameAdjustments scale a per-game prediction for a specific upcoming
 game (opponent, back-to-back). Fit them with fit_game_adjustments(). A
 TeammatesOutModel scales it for minutes freed up by injured teammates.
 
-The live optimizer uses `get_method(DEFAULT_METHOD)`; the backtest compares
-everything in `METHODS`. To add a method, write a function with the signature above
+The live optimizer falls back to `get_method(DEFAULT_METHOD)` for players the learned
+model can't cover. FormulaPredictor wraps any method (plus adjustments, by name) for
+evaluation/backtest.py. To add a method, write a function with the signature above
 and register it at the bottom of this file.
 """
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import NamedTuple
+
+from predictor.base import Predictor
 
 
 class Game(NamedTuple):
@@ -554,3 +557,54 @@ def get_method(name: str) -> PredictionMethod:
         raise ValueError(
             f"Unknown method '{name}'. Available: {', '.join(METHODS)}"
         ) from None
+
+
+# --- As an evaluated predictor ----------------------------------------------------------
+
+
+def adjustment_suffixes() -> dict[str, list[str]]:
+    """Name suffix -> per-game factor columns (predictor.features.FACTOR_COLUMNS)."""
+    out = {" +opp": ["opp"], " +b2b": ["b2b"], " +opp+b2b": ["opp+b2b"]}
+    for m in [*TEAMMATES_OUT_MODELS, *VEGAS_MODELS]:
+        out[f" +{m.label}"] = [m.label]
+        out[f" +opp+{m.label}"] = ["opp", m.label]
+    return out
+
+
+def adjusted_names(base: str) -> list[str]:
+    """Every adjusted variant of a base method's name."""
+    return [base + s for s in adjustment_suffixes()]
+
+
+class FormulaPredictor(Predictor):
+    """A hand-built method, optionally times per-game adjustment factors."""
+
+    def __init__(self, name: str, base: str, factors: list[str]):
+        self.name, self.base, self.factors = name, base, factors
+
+    @classmethod
+    def from_name(cls, name: str) -> "FormulaPredictor":
+        if name in METHODS:
+            return cls(name, name, [])
+        for suffix, factors in sorted(adjustment_suffixes().items(), key=lambda kv: -len(kv[0])):
+            if name.endswith(suffix) and name[: -len(suffix)] in METHODS:
+                return cls(name, name[: -len(suffix)], factors)
+        raise ValueError(
+            f"Unknown method '{name}'. Formulas: {', '.join(METHODS)}; optionally followed by "
+            "' +opp', ' +b2b', ' +opp+b2b', ' +tm b=.. pos=..', ' +vegas a=.. bo=..' "
+            "(or ' +opp+tm ...', ' +opp+vegas ...'); or 'lgbm', 'transformer', 'mean(A; B)'."
+        )
+
+    def fit(self, data, season: str) -> None:
+        pass
+
+    def formula_bases(self) -> list[str]:
+        return [self.base]
+
+    def predict(self, data, season: str):
+        cols = data.formula_columns(season, [self.base])
+        p = cols[self.base].to_numpy(float).copy()
+        for f in self.factors:
+            p *= cols[f].to_numpy(float)
+        return p
+

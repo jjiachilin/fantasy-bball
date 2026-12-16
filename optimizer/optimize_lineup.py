@@ -1,7 +1,7 @@
 import argparse
 from datetime import date, timedelta
 import os
-from fetcher import (
+from sources.espn import (
     build_milp_candidate_pool,
     build_roster_inputs,
     connect_league,
@@ -10,8 +10,9 @@ from fetcher import (
     safe_fetch_game_logs,
     safe_predict_game_points,
 )
-from scoring import DEFAULT_METHOD
-from optimizer import (
+from predictor import load_live
+from predictor.formulas import DEFAULT_METHOD
+from optimizer.optimizer import (
     attribute_move_gains,
     projection_variance,
     solve_weekly_milp,
@@ -62,28 +63,34 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--predictor",
-        choices=["lgbm", "handbuilt"],
-        default="lgbm",
-        help="How to project points: the LightGBM model (default; best in the backtest, "
-        "train it with `python gbm_model.py --save-live`) or the hand-built method "
-        "DEFAULT_METHOD in scoring.py.",
+        choices=["lgbm", "transformer", "handbuilt"],
+        default="transformer",
+        help="How to project points: the transformer with rotation and matchup encoders "
+        "(default; best in the backtest), the LightGBM model, or the hand-built method "
+        "DEFAULT_METHOD in predictor/formulas.py. Train a model with `python -m "
+        "training.train_live --method transformer` (or lgbm).",
     )
     return parser.parse_args()
 
 
 def load_predictor(kind: str, espn_year: int):
-    """The LightGBM predictor, or None (hand-built method) if asked for or unavailable."""
-    if kind != "lgbm":
+    """The LightGBM or transformer predictor, or None (hand-built method) if asked for or
+    unavailable."""
+    if kind == "handbuilt":
         print(f"Predictor: {DEFAULT_METHOD} (hand-built)")
         return None
+    name = {"lgbm": "LightGBM", "transformer": "Transformer"}[kind]
     try:
-        from live_gbm import LiveGBM
-
-        predictor = LiveGBM(espn_year)
+        predictor = load_live(kind, espn_year)
+        if kind == "transformer":
+            name += f" ({predictor.label}, {len(predictor.models)} seed(s))"
+            if not (predictor.rotation and predictor.matchup):
+                print("Warning: the saved transformer has no rotation/matchup encoders; "
+                      "retrain it with `python -m training.train_live --method transformer`.")
     except Exception as exc:
-        print(f"Warning: LightGBM predictor unavailable ({exc}); using {DEFAULT_METHOD}.")
+        print(f"Warning: {name} predictor unavailable ({exc}); using {DEFAULT_METHOD}.")
         return None
-    print("Predictor: LightGBM (falls back to the hand-built method for unmatched players)")
+    print(f"Predictor: {name} (falls back to the hand-built method for unmatched players)")
     return predictor
 
 
