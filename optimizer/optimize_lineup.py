@@ -71,6 +71,13 @@ def parse_args() -> argparse.Namespace:
         "DEFAULT_METHOD in predictor/formulas.py. Train a model with `python -m "
         "training.train_live --method transformer` (or lgbm).",
     )
+    parser.add_argument(
+        "--device",
+        default="cpu",
+        choices=["cpu", "auto", "cuda"],
+        help="Transformer device: cpu (default), auto (GPU when available), or cuda "
+        "(GPU required).",
+    )
     return parser.parse_args()
 
 
@@ -130,6 +137,9 @@ if __name__ == "__main__":
     ]
 
     schedule_by_date = fetch_nba_schedule_by_date(dates)
+    if args.predictor == "transformer":
+        from predictor.transformer import set_device
+        set_device(args.device)
     predictor = load_predictor(args.predictor, int(league.year))
     players = build_milp_candidate_pool(
         league=league,

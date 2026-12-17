@@ -23,9 +23,15 @@ def main() -> None:
     parser.add_argument("--scoring", default=DEFAULT_SYSTEM, choices=sorted(SYSTEMS))
     parser.add_argument("--last-season", default=LAST_COMPLETE_SEASON)
     parser.add_argument("--rebuild", action="store_true", help="Recompute the cached rows.")
+    parser.add_argument("--device", default="cpu", choices=["cpu", "auto", "cuda"],
+                        help="Training device (transformer only): cpu (default), auto (GPU when "
+                             "available), or cuda (GPU required).")
     args = parser.parse_args()
     if args.method.split()[0] not in LIVE_PREDICTORS:
         parser.error(f"--method must be one of {', '.join(LIVE_PREDICTORS)}")
+    if args.method.split()[0] == "transformer":
+        from predictor.transformer import set_device
+        set_device(args.device)
     predictor = get_predictor(args.method)
     predictor.save_live(Dataset(args.last_season, args.scoring, rebuild=args.rebuild))
 

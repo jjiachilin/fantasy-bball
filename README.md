@@ -7,12 +7,10 @@ be solved for a globally optimal solution.
 
 ## Setup Instructions
 
-Install python dependencies
+Install dependencies with uv
 ```
-python3 -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip
-pip install -r requirements.txt
+uv sync
+source .venv/bin/activate   # or run everything as `uv run python ...`
 ```
 Set account details in environment variables. Get ESPN_SWID and ESPN_S2 from your cookies after logging into
 ESPN fantasy basketball page.
@@ -493,6 +491,11 @@ python -m training.plot_training                 # chart of every data/nn_dev_*.
 python -m evaluation.backtest --methods transformer lgbm "mean(transformer; lgbm)"
 # live
 python -m training.train_live --method transformer
+# train / predict on the GPU (CUDA or ROCm) instead of CPU --default is --device cpu;
+# use --device auto to use the GPU when one is present, or --device cuda to require it.
+python -m training.train_live --method transformer --device cuda
+python -m evaluation.backtest --methods transformer --device auto
+python -m optimizer.optimize_lineup --predictor transformer --device cuda
 ```
 
 ### Checkpoints

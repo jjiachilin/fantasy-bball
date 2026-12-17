@@ -5,12 +5,44 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 import statistics
+import time
 
 import truststore
 
 truststore.inject_into_ssl()
 
 import pandas as pd
+
+from curl_cffi import requests as _cffi_requests
+
+
+class _ChromeSession(_cffi_requests.Session):
+    """curl_cffi Session that always impersonates Chrome."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("impersonate", "chrome")
+        super().__init__(*args, **kwargs)
+
+
+def patch_nba_http() -> None:
+    """Route all nba_api calls to stats.nba.com through curl_cffi with Chrome TLS
+    impersonation — stats.nba.com's CDN blocks the default requests TLS
+    fingerprint (see test_nba_api.py). nba_api only uses `requests.Session()`
+    and `requests.RequestException` from that module, so a small facade with
+    the curl_cffi equivalents is enough."""
+    from types import SimpleNamespace
+
+    from curl_cffi.curl import CurlError
+
+    import nba_api.library.http as nba_http
+
+    nba_http.requests = SimpleNamespace(
+        Session=_ChromeSession,
+        RequestException=CurlError,
+    )
+
+
+patch_nba_http()
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE_DIR = ROOT / "data"
@@ -32,6 +64,20 @@ def seasons_between(first: str, last: str) -> list[str]:
     return out[::-1]
 
 
+def _with_retries(fn, attempts: int = 4, backoff: float = 5.0):
+    """Run a stats.nba.com fetch with retries and exponential backoff (its paginated
+    responses are slow and often time out or get rate-limited)."""
+    last = None
+    for i in range(attempts):
+        try:
+            return fn()
+        except Exception as exc:  # noqa: BLE001 - any network failure is retryable
+            last = exc
+            if i < attempts - 1:
+                time.sleep(backoff * (2 ** i))
+    raise last
+
+
 def load_season_box_scores(season: str) -> pd.DataFrame:
     """Every regular-season player-game for a season, cached to data/ after first fetch."""
     CACHE_DIR.mkdir(exist_ok=True)
@@ -39,15 +85,19 @@ def load_season_box_scores(season: str) -> pd.DataFrame:
     if cache.exists():
         return pd.read_csv(cache, parse_dates=["GAME_DATE"])
 
-    from nba_api.stats.endpoints import leaguegamelog
+    def fetch() -> pd.DataFrame:
+        from nba_api.stats.endpoints import leaguegamelog
 
-    df = leaguegamelog.LeagueGameLog(
-        season=season,
-        player_or_team_abbreviation="P",
-        season_type_all_star="Regular Season",
-        timeout=60,
-    ).get_data_frames()[0]
-    df["GAME_DATE"] = pd.to_datetime(df["GAME_DATE"])
+        df = leaguegamelog.LeagueGameLog(
+            season=season,
+            player_or_team_abbreviation="P",
+            season_type_all_star="Regular Season",
+            timeout=60,
+        ).get_data_frames()[0]
+        df["GAME_DATE"] = pd.to_datetime(df["GAME_DATE"])
+        return df
+
+    df = _with_retries(fetch)
     df.to_csv(cache, index=False)
     return df
 
@@ -148,9 +198,12 @@ def load_positions() -> dict[int, str]:
     CACHE_DIR.mkdir(exist_ok=True)
     cache = CACHE_DIR / "player_positions.csv"
     if not cache.exists():
-        from nba_api.stats.endpoints import playerindex
+        def fetch() -> pd.DataFrame:
+            from nba_api.stats.endpoints import playerindex
 
-        df = playerindex.PlayerIndex(historical_nullable="1", timeout=60).get_data_frames()[0]
+            return playerindex.PlayerIndex(historical_nullable="1", timeout=60).get_data_frames()[0]
+
+        df = _with_retries(fetch)
         df[["PERSON_ID", "POSITION"]].to_csv(cache, index=False)
     df = pd.read_csv(cache).dropna()
     return dict(zip(df["PERSON_ID"].astype(int), df["POSITION"].astype(str)))

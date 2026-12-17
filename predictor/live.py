@@ -16,7 +16,7 @@ player's predictions are scaled by (his ESPN points per game in your league) / (
 ESPN-standard points per game from box scores) this season.
 """
 
-from datetime import date
+from datetime import date, timedelta
 import math
 
 import pandas as pd
@@ -33,7 +33,8 @@ from sources.game_logs import (
     league_rate,
     team_game_days,
 )
-from sources.nba import CACHE_DIR, ESPN_SCOREBOARD, load_positions, load_season_box_scores, previous_season
+from sources.nba import (CACHE_DIR, ESPN_SCOREBOARD, _with_retries, load_positions,
+                         load_season_box_scores, previous_season)
 
 NAME_SUFFIXES = {"jr", "sr", "ii", "iii", "iv", "v"}
 MIN_SCALE_GAMES = 5  # games needed to trust a player's own league-scoring ratio
@@ -51,22 +52,45 @@ def _strip_suffix(name: str) -> str:
 
 
 def load_current_box_scores(season: str, today: date) -> pd.DataFrame:
-    """This season's player-games so far, refetched at most once a day."""
-    cache = CACHE_DIR / f"live_player_games_{season}.csv"
-    if cache.exists():
-        df = pd.read_csv(cache, parse_dates=["GAME_DATE"])
-        if date.fromtimestamp(cache.stat().st_mtime) == today:
-            return df
-    from nba_api.stats.endpoints import leaguegamelog
-
-    df = leaguegamelog.LeagueGameLog(
-        season=season,
-        player_or_team_abbreviation="P",
-        season_type_all_star="Regular Season",
-        timeout=60,
-    ).get_data_frames()[0]
-    df["GAME_DATE"] = pd.to_datetime(df["GAME_DATE"])
+    """This season's player-games so far. The cache is updated incrementally (only the
+    games since the last cached game date) since a full-season refetch from
+    stats.nba.com is slow and flaky."""
     CACHE_DIR.mkdir(exist_ok=True)
+    cache = CACHE_DIR / f"live_player_games_{season}.csv"
+    existing = None
+    if cache.exists():
+        existing = pd.read_csv(cache, parse_dates=["GAME_DATE"])
+        if existing.empty or existing["GAME_DATE"].max().date() >= today:
+            return existing
+
+    def fetch() -> pd.DataFrame:
+        from nba_api.stats.endpoints import leaguegamelog
+
+        kwargs = dict(
+            season=season,
+            player_or_team_abbreviation="P",
+            season_type_all_star="Regular Season",
+            timeout=50,
+        )
+        if existing is not None and not existing.empty:
+            since = existing["GAME_DATE"].max().date() + timedelta(days=1)
+            kwargs["date_from_nullable"] = since.strftime("%m/%d/%Y")
+        df = leaguegamelog.LeagueGameLog(**kwargs).get_data_frames()[0]
+        df["GAME_DATE"] = pd.to_datetime(df["GAME_DATE"])
+        return df
+
+    try:
+        df = _with_retries(fetch, attempts=1, backoff=3.0)
+    except Exception as exc:  # noqa: BLE001 - a stale cache is better than no predictor
+        if existing is not None and not existing.empty:
+            print(f"Warning: refetch of {season} box scores failed ({exc}); "
+                  f"using the stale cache (through {existing['GAME_DATE'].max().date()}).")
+            return existing
+        raise
+    if existing is not None and not existing.empty and len(df):
+        df = pd.concat([existing, df], ignore_index=True)
+        df = df.drop_duplicates(subset=["PLAYER_ID", "GAME_ID"])
+        df = df.sort_values(["GAME_DATE", "PLAYER_NAME"]).reset_index(drop=True)
     df.to_csv(cache, index=False)
     return df
 

@@ -47,6 +47,40 @@ import pandas as pd
 import torch
 from torch import nn
 
+# Device for training/inference. Defaults to CPU; toggle per run with set_device(...) --
+# driven by the CLI --device flag (cpu | auto | cuda). See set_device / get_device.
+_DEVICE = torch.device("cpu")
+
+
+def set_device(dev: str = "cpu") -> torch.device:
+    """Select the training/inference device. Must be called before building/using a
+    transformer model. "cpu" (default), "auto" (GPU when available, else CPU), or
+    "cuda" (GPU required; errors if no CUDA/ROCm device is present)."""
+    global _DEVICE
+    dev = (dev or "cpu").lower().strip()
+    if dev == "cpu":
+        _DEVICE = torch.device("cpu")
+    elif dev == "auto":
+        _DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    elif dev == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("--device cuda: no GPU (CUDA/ROCm) available")
+        _DEVICE = torch.device("cuda")
+    else:
+        raise ValueError(f"--device must be one of cpu, auto, cuda (got {dev!r})")
+    return _DEVICE
+
+
+def get_device() -> torch.device:
+    """The device currently selected by set_device (defaults to CPU)."""
+    return _DEVICE
+
+
+def _t(arr) -> torch.Tensor:
+    """numpy -> tensor on the current device (GPU only if set_device picked one)."""
+    return torch.from_numpy(arr).to(_DEVICE)
+
+
 from predictor.base import Predictor
 from predictor.features import TRAIN_START
 from predictor.formulas import GameLog
@@ -238,7 +272,7 @@ class RotationEncoder(nn.Module):
         """tm_x G x T x F, tm_valid G x T (bool), player G x D -> G x D (and, with
         `slots`, each teammate's state after self-attention, G x T x D)."""
         h = torch.cat([self.null.expand(len(tm_x), 1, -1), self.embed(tm_x)], 1)
-        pad = ~torch.cat([torch.ones(len(tm_x), 1, dtype=torch.bool), tm_valid], 1)
+        pad = ~torch.cat([torch.ones(len(tm_x), 1, dtype=torch.bool, device=tm_x.device), tm_valid], 1)
         h = self.layer(h, src_key_padding_mask=pad)
         out, _ = self.attend(self.query(player)[:, None], h, h, key_padding_mask=pad)
         return (self.norm(out[:, 0]), h[:, 1:]) if slots else self.norm(out[:, 0])
@@ -338,7 +372,7 @@ class Rotation:
         if self.positions:
             same = (x[..., -3:] * self.group_pos[groups][:, None, :]).max(-1, keepdims=True)
             x = np.concatenate([x, same], -1)
-        return torch.from_numpy(x), torch.from_numpy(valid)
+        return _t(x), _t(valid)
 
 
 class MatchupEncoder(nn.Module):
@@ -360,7 +394,7 @@ class MatchupEncoder(nn.Module):
         """op_x R x K x F (most recent first), op_valid R x K, player R x D -> R x D."""
         h = self.embed(op_x) + self.recency.weight[None]
         h = torch.cat([self.null.expand(len(op_x), 1, -1), h], 1)
-        pad = ~torch.cat([torch.ones(len(op_x), 1, dtype=torch.bool), op_valid], 1)
+        pad = ~torch.cat([torch.ones(len(op_x), 1, dtype=torch.bool, device=op_x.device), op_valid], 1)
         h = self.layer(h, src_key_padding_mask=pad)
         q = self.query(torch.cat([player, q_basic], -1))[:, None]
         out, _ = self.attend(q, h, h, key_padding_mask=pad)
@@ -439,7 +473,7 @@ class Matchup:
 
     def batch(self, rows: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
         c = self.combo_of_row[rows]
-        return torch.from_numpy(self.x[c]), torch.from_numpy(self.valid[c])
+        return _t(self.x[c]), _t(self.valid[c])
 
 
 def mlp(n_in: int, n_out: int = 1) -> nn.Sequential:
@@ -583,11 +617,11 @@ def pretrain(model: PointsModel, tokens: Tokens, last_season: str, epochs: int,
             q = np.stack([tokens.log_gap[nxt], tokens.home[nxt], tokens.b2b[nxt],
                           tokens.new_season[nxt]], -1)
             y = (tokens.points[nxt] - tokens.points_mean) / tokens.points_sd
-            m = torch.from_numpy(valid[:, 1:])
-            pred = model.pretrain_forward(torch.from_numpy(x), torch.from_numpy(q))
-            loss = ((pred[..., 0] - torch.from_numpy(y)) ** 2)[m].mean()
+            m = _t(valid[:, 1:])
+            pred = model.pretrain_forward(_t(x), _t(q))
+            loss = ((pred[..., 0] - _t(y)) ** 2)[m].mean()
             if pred.shape[-1] > 1:  # next-game minutes, z-scored like the token feature
-                y_min = torch.from_numpy(tokens.features[nxt, MIN_COL])
+                y_min = _t(tokens.features[nxt, MIN_COL])
                 loss_min = ((pred[..., 1] - y_min) ** 2)[m].mean()
                 # Report the points part only, comparable with points-only pretraining.
                 loss, shown = loss + MINUTES_WEIGHT * loss_min, loss
@@ -721,11 +755,10 @@ class Trainer:
         d = self.data
         tm = self.rotation.batch(groups) if self.rotation is not None else None
         op = self.matchup.batch(rows) if self.matchup is not None else None
-        m0 = torch.from_numpy(d.base_minutes[rows])
-        out = self.model(torch.from_numpy(x), torch.from_numpy(length), torch.from_numpy(which),
-                         torch.from_numpy(d.q_basic[rows]), torch.from_numpy(self.q_row[rows]), tm, op,
-                         m0)
-        return decode(out, self.model.minutes, self.target, torch.from_numpy(d.baseline[rows]),
+        m0 = _t(d.base_minutes[rows])
+        out = self.model(_t(x), _t(length), _t(which),
+                         _t(d.q_basic[rows]), _t(self.q_row[rows]), tm, op, m0)
+        return decode(out, self.model.minutes, self.target, _t(d.baseline[rows]),
                       self.offset, m0)
 
     def run(self, groups, rng=None, opt=None, sched=None) -> tuple[np.ndarray, np.ndarray]:
@@ -739,10 +772,10 @@ class Trainer:
                 x, length = self.tokens.gather(self.data.start[g], self.data.end[g])
                 pred, mins = self.predict_rows(rows, which, x, length, g)
                 if opt is not None:
-                    y = torch.from_numpy(self.data.points[rows])
+                    y = _t(self.data.points[rows])
                     loss = ((pred - y) / POINT_SCALE).pow(2).mean()
                     if mins is not None:
-                        y_min = torch.from_numpy(self.data.minutes[rows])
+                        y_min = _t(self.data.minutes[rows])
                         ok = ~torch.isnan(y_min)
                         loss = loss + MINUTES_WEIGHT * ((mins - y_min)[ok] / POINT_SCALE).pow(2).mean()
                     opt.zero_grad()
@@ -751,9 +784,9 @@ class Trainer:
                     opt.step()
                     sched.step()
                 all_rows.append(rows)
-                all_pred.append(pred.detach().numpy())
+                all_pred.append(pred.detach().cpu().numpy())
                 if mins is not None:
-                    all_min.append(mins.detach().numpy())
+                    all_min.append(mins.detach().cpu().numpy())
         self.minutes_pred = np.concatenate(all_min) if all_min else None
         return np.concatenate(all_rows), np.concatenate(all_pred)
 
@@ -800,6 +833,7 @@ def train_model(args, seed: int, tokens: Tokens, data: RowData, last_season: str
                         rotation=rotation is not None, matchup=matchup is not None,
                         minutes=args.minutes, pretrain_minutes=args.pretrain_minutes,
                         tm_features=rotation.n_features if rotation is not None else len(TM_FEATURES))
+    model = model.to(_DEVICE)
     if checkpoint is not None and checkpoint.exists():
         model.load_state_dict(torch.load(checkpoint, weights_only=True))
         print(f"  fine-tuned model loaded from {checkpoint.name}", flush=True)
@@ -1088,6 +1122,7 @@ class LiveTransformer(LiveFeatures):
                                 tm_features=len(TM_FEATURES)
                                 + (len(TM_POSITION_FEATURES) if self.tm_positions else 0))
             model.load_state_dict(state)
+            model = model.to(_DEVICE)
             model.eval()
             self.models.append(model)
         super().__init__(espn_year, today, scoring)
@@ -1138,7 +1173,7 @@ class LiveTransformer(LiveFeatures):
         q_row = row_query(raw, np.array(ck["row_mu"]), np.array(ck["row_sd"]),
                           np.array(ck["nan_cols"], bool))
 
-        args = [torch.from_numpy(a) for a in (x, length, which, q_basic, q_row)]
+        args = [_t(a) for a in (x, length, which, q_basic, q_row)]
         tm = op = None
         if self.rotation:
             groups = SimpleNamespace(end=end, group_season=np.full(len(pids), self.season, object),
@@ -1149,9 +1184,9 @@ class LiveTransformer(LiveFeatures):
             targets = pd.DataFrame({"season": self.season, "run": self.run, "pid": row_pid,
                                     "day": day})
             op = Matchup(tok, targets, opp=[k["opp"] for k in keys]).batch(np.arange(len(keys)))
-        baseline = torch.tensor([k["baseline"] for k in keys], dtype=torch.float32)
-        m0 = torch.tensor([max(r["ewma5_mpg"], 1.0) for r in rows], dtype=torch.float32)
+        baseline = torch.tensor([k["baseline"] for k in keys], dtype=torch.float32, device=_DEVICE)
+        m0 = torch.tensor([max(r["ewma5_mpg"], 1.0) for r in rows], dtype=torch.float32, device=_DEVICE)
         with torch.no_grad():
             pred = np.mean([decode(m(*args, tm, op, m0), self.minutes, ck["target"], baseline,
-                                   tok.points_mean, m0)[0].numpy() for m in self.models], axis=0)
+                                   tok.points_mean, m0)[0].cpu().numpy() for m in self.models], axis=0)
         return self.finish(keys, pred, scale_inputs)

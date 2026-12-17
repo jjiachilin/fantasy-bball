@@ -274,6 +274,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--save", metavar="PATH",
                         help="Save every method's per-game predictions (pickle) for later "
                              "comparisons.")
+    parser.add_argument("--device", default="cpu", choices=["cpu", "auto", "cuda"],
+                        help="Transformer device: cpu (default), auto (GPU when available), or "
+                             "cuda (GPU required).")
     return parser.parse_args()
 
 
@@ -285,6 +288,9 @@ def main() -> None:
     for base in args.adjust:
         names += [base, *adjusted_names(base)]
     names = list(dict.fromkeys([*names, args.baseline]))
+    if any(n.split()[0] == "transformer" for n in names):
+        from predictor.transformer import set_device
+        set_device(args.device)
     daily = args.protocol == "daily"
     system = get_scoring_system(args.scoring)
     print(f"Scoring: {system.name} ({system.description})")
