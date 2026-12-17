@@ -60,8 +60,11 @@ def load_current_box_scores(season: str, today: date) -> pd.DataFrame:
     existing = None
     if cache.exists():
         existing = pd.read_csv(cache, parse_dates=["GAME_DATE"])
-        if existing.empty or existing["GAME_DATE"].max().date() >= today:
-            return existing
+        if not existing.empty:  # a header-only cache (no games) counts as missing
+            if existing["GAME_DATE"].max().date() >= today:
+                return existing
+        else:
+            existing = None
 
     def fetch() -> pd.DataFrame:
         from nba_api.stats.endpoints import leaguegamelog
@@ -77,6 +80,8 @@ def load_current_box_scores(season: str, today: date) -> pd.DataFrame:
             kwargs["date_from_nullable"] = since.strftime("%m/%d/%Y")
         df = leaguegamelog.LeagueGameLog(**kwargs).get_data_frames()[0]
         df["GAME_DATE"] = pd.to_datetime(df["GAME_DATE"])
+        if not len(df):  # keep GAME_DATE datetime-typed even when empty
+            df["GAME_DATE"] = pd.Series(dtype="datetime64[ns]")
         return df
 
     try:
@@ -87,11 +92,14 @@ def load_current_box_scores(season: str, today: date) -> pd.DataFrame:
                   f"using the stale cache (through {existing['GAME_DATE'].max().date()}).")
             return existing
         raise
-    if existing is not None and not existing.empty and len(df):
-        df = pd.concat([existing, df], ignore_index=True)
-        df = df.drop_duplicates(subset=["PLAYER_ID", "GAME_ID"])
+    if len(df):
+        if existing is not None and not existing.empty:
+            df = pd.concat([existing, df], ignore_index=True)
+            df = df.drop_duplicates(subset=["PLAYER_ID", "GAME_ID"])
         df = df.sort_values(["GAME_DATE", "PLAYER_NAME"]).reset_index(drop=True)
-    df.to_csv(cache, index=False)
+        df.to_csv(cache, index=False)
+    elif existing is not None and not existing.empty:
+        return existing  # no new games: keep the existing cache intact
     return df
 
 
@@ -129,7 +137,9 @@ class LiveFeatures:
         self.season = nba_season(espn_year)
         system = get_scoring_system(scoring)
         box = load_current_box_scores(self.season, self.today)
-        self.box = box = box[box["GAME_DATE"].dt.date < self.today]
+        if len(box):  # an empty box frame can have an object-typed GAME_DATE
+            box = box[pd.to_datetime(box["GAME_DATE"]).dt.date < self.today]
+        self.box = box
         try:
             prev_box = load_season_box_scores(previous_season(self.season))
         except Exception:
